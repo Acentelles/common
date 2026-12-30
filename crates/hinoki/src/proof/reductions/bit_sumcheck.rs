@@ -6,26 +6,23 @@ use ff::PrimeField;
 #[cfg(test)]
 use pasta_curves::pallas::Base as Fp;
 
-use super::sumcheck::{Sumcheck, SumcheckField, eq_table, eval_round, prove_dot_with, prove_round};
+use super::sumcheck::{
+    Sumcheck, SumcheckField, eq_table, eval_round, fold_dot_round, prove_dot_with, prove_round,
+};
+#[cfg(feature = "multicore")]
+use crate::multicore::prelude::*;
 use crate::{
     circuit::relation::{Packed, WordShape},
-    fp64_field::{Fq2, Fq2Products},
-    multicore::{TheBestReduce, prelude::*},
+    fp64_field::{Fq2, Fq2Acc},
+    multicore::TheBestReduce,
     pcs::MAX_WITNESS_LOG,
     transcript::Blake2sTranscript,
 };
 
 const CHUNK_LOG: usize = 18;
 const CHUNK_BITS: usize = 1 << CHUNK_LOG;
-// A worker's share of the words in a packed round. Its products are reduced
-// together.
-const SHARE: usize = 1 << 10;
 // Fold at most 32 bits per group before building the dense tables.
 const MAX_PACKED_ROUNDS: usize = 5;
-// A packed round passes over every word, and a dense round over tables
-// that halve with each round before them. From the fifth round on the
-// dense one is the cheaper, so only a prover short of memory packs it.
-const PACKED_ROUNDS: usize = 4;
 
 /// The witness grid fits in 25 address bits. The remaining bits hold a word width.
 #[derive(Clone, Copy)]
@@ -48,7 +45,7 @@ impl Interval {
         (self.0 & Self::ADDRESS_MASK) as usize
     }
 
-    fn word(self) -> WordShape {
+    pub(super) fn word(self) -> WordShape {
         WordShape {
             bit: self.bit(),
             width: (self.0 >> MAX_WITNESS_LOG) as u8,
@@ -129,9 +126,8 @@ impl BitChunks {
         }
     }
 
-    /// The interval at `index` of [`Self::intervals`].
-    pub(super) fn interval(&self, index: usize) -> WordShape {
-        self.words[index].word()
+    pub(super) fn words(&self) -> &[Interval] {
+        &self.words
     }
 
     pub(super) fn intervals(&self) -> impl ExactSizeIterator<Item = WordShape> + '_ {
@@ -148,56 +144,66 @@ impl BitChunks {
 
     fn first_round<S: PackedField>(&self, coefficients: &[S], witness: &Packed) -> [S; 2] {
         const EVEN: u64 = 0x5555_5555_5555_5555;
-        let swapped = Packed {
-            words: (&witness.words)
-                .into_par_iter()
-                .map(|&word| (word & EVEN) << 1 | (word & !EVEN) >> 1)
-                .collect(),
-        };
+        const CHUNK: usize = 2048;
         // For the quadratic term, each weight at i is multiplied by
         // b_i - b_(i xor 1). Word reads batch these sums on the packed bits.
-        // The sums are the constant term, and what the quadratic term adds
-        // and what it takes away.
-        let share = |(words, weights): (&[Interval], &[S])| {
-            let mut sums = [S::Products::default(); 3];
-            for (&interval, &weight) in words.iter().zip(weights) {
-                if S::SKIP_ZERO && weight == S::SC_ZERO {
-                    continue;
-                }
-                let word = interval.word();
-                let (value, adjacent) = if word.width == 1 {
-                    (
-                        u64::from(witness.bit(word.bit)),
-                        u64::from(witness.bit(word.bit ^ 1)),
-                    )
-                } else {
-                    (witness.read(word), swapped.read(word))
-                };
-                let even = if word.bit.is_multiple_of(2) {
-                    EVEN
-                } else {
-                    !EVEN
-                };
-                S::add_scaled(&mut sums[0], weight, value & even);
-                if value >= adjacent {
-                    S::add_scaled(&mut sums[1], weight, value - adjacent);
-                } else {
-                    S::add_scaled(&mut sums[2], weight, adjacent - value);
-                }
-            }
-            let [constant, added, taken] = sums.map(S::products_sum);
-            [constant, added - taken]
-        };
         #[cfg(feature = "multicore")]
-        let shares = self
+        let chunks = self
             .words
-            .par_chunks(SHARE)
-            .zip(coefficients.par_chunks(SHARE));
+            .par_chunks(CHUNK)
+            .zip(coefficients.par_chunks(CHUNK));
         #[cfg(not(feature = "multicore"))]
-        let shares = self.words.chunks(SHARE).zip(coefficients.chunks(SHARE));
-        shares
-            .map(share)
-            .the_best_reduce(|| [S::SC_ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+        let chunks = self.words.chunks(CHUNK).zip(coefficients.chunks(CHUNK));
+        let [constant, quadratic] = chunks
+            .map(|(words, coeffs)| {
+                let mut c = S::Acc::default();
+                let mut q = S::Acc::default();
+                for (&interval, &weight) in words.iter().zip(coeffs) {
+                    if S::SKIP_ZERO && weight == S::SC_ZERO {
+                        continue;
+                    }
+                    let word = interval.word();
+                    if word.width == 1 {
+                        let bit = witness.bit(word.bit);
+                        let adjacent = witness.bit(word.bit ^ 1);
+                        if word.bit.is_multiple_of(2) && bit {
+                            S::acc_add(&mut c, weight);
+                        }
+                        match (bit, adjacent) {
+                            (true, false) => S::acc_add(&mut q, weight),
+                            (false, true) => S::acc_add(&mut q, S::SC_ZERO - weight),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    let value = witness.read(word);
+                    let adjacent = read_swapped(witness, word);
+                    let even = if word.bit.is_multiple_of(2) {
+                        EVEN
+                    } else {
+                        !EVEN
+                    };
+                    let v_even = value & even;
+                    if v_even != 0 {
+                        S::acc_add_scaled_u64(&mut c, weight, v_even);
+                    }
+                    if value > adjacent {
+                        S::acc_add_scaled_u64(&mut q, weight, value - adjacent);
+                    } else if adjacent > value {
+                        S::acc_add_scaled_u64(&mut q, S::SC_ZERO - weight, adjacent - value);
+                    }
+                }
+                [c, q]
+            })
+            .the_best_reduce(
+                || [S::Acc::default(), S::Acc::default()],
+                |mut a, b| {
+                    S::acc_merge(&mut a[0], b[0]);
+                    S::acc_merge(&mut a[1], b[1]);
+                    a
+                },
+            );
+        [S::acc_finish(constant), S::acc_finish(quadratic)]
     }
 
     fn packed_round<S: PackedField>(
@@ -206,96 +212,202 @@ impl BitChunks {
         witness: &Packed,
         fold: &ChunkFold<S>,
     ) -> [S; 2] {
+        const CHUNK: usize = 2048;
         let width = fold.width;
         let pair_width = 2 * width;
         let tables = fold.aligned_round_tables();
         let boundaries = BoundaryResponses::new(fold);
-        let pair_round =
-            |word: WordShape, start: usize| pair_round(&boundaries, fold, witness, word, start);
+        let p0 = &fold.patterns[0];
+        let eq = &fold.eq;
+        let width_mask = u64::MAX >> (64 - width);
+        let pair_mask = u64::MAX >> (64 - pair_width);
+        let pair_round_bits = |word, start, bits: u64| match &boundaries {
+            Some(responses) => responses.round_bits(word, start, bits as usize),
+            None => fold.pair_round_bits(word, start, bits),
+        };
 
         // Add each word's weight contribution independently. The round
         // coefficients are linear in these weights, including overlapping views.
-        let share = |(words, coefficients): (&[Interval], &[S])| {
-            let mut sums = [S::Products::default(); 2];
-            for (&interval, &coefficient) in words.iter().zip(coefficients) {
-                if S::SKIP_ZERO && coefficient == S::SC_ZERO {
-                    continue;
-                }
-                let word = interval.word();
-                if word.width == 1 {
-                    if boundaries.is_some() {
-                        let ([a, b], _) = pair_round(word, word.bit & !(pair_width - 1));
-                        S::add_product(&mut sums[0], coefficient, a);
-                        S::add_product(&mut sums[1], coefficient, b);
+        #[cfg(feature = "multicore")]
+        let chunks = self
+            .words
+            .par_chunks(CHUNK)
+            .zip(coefficients.par_chunks(CHUNK));
+        #[cfg(not(feature = "multicore"))]
+        let chunks = self.words.chunks(CHUNK).zip(coefficients.chunks(CHUNK));
+        let [constant, quadratic] = chunks
+            .map(|(words, coeffs)| {
+                let mut c_acc = S::Acc::default();
+                let mut q_acc = S::Acc::default();
+                for (&interval, &coefficient) in words.iter().zip(coeffs) {
+                    if S::SKIP_ZERO && coefficient == S::SC_ZERO {
                         continue;
                     }
-                    let bits = witness.read(WordShape {
-                        bit: word.bit & !(pair_width - 1),
-                        width: pair_width as u8,
-                    });
-                    let left = fold.value(bits & ((1 << width) - 1));
-                    let right = fold.value(bits >> width);
-                    let weight = coefficient * fold.interval[word.bit & (width - 1)][1];
-                    if word.bit & width == 0 {
-                        S::add_product(&mut sums[0], weight, left);
-                        S::add_product(&mut sums[1], weight, left - right);
+                    let word = interval.word();
+                    if word.width == 1 {
+                        let bits = witness.read(WordShape {
+                            bit: word.bit & !(pair_width - 1),
+                            width: pair_width as u8,
+                        });
+                        if bits == 0 {
+                            continue;
+                        }
+                        let left_bits = bits & width_mask;
+                        let right_bits = bits >> width;
+                        let left = if width <= 8 {
+                            p0[left_bits as usize]
+                        } else if left_bits == 0 {
+                            S::SC_ZERO
+                        } else {
+                            fold.value(left_bits)
+                        };
+                        let right = if width <= 8 {
+                            p0[right_bits as usize]
+                        } else if right_bits == 0 {
+                            S::SC_ZERO
+                        } else {
+                            fold.value(right_bits)
+                        };
+                        let weight = coefficient * eq[word.bit & (width - 1)];
+                        if word.bit & width == 0 {
+                            if left_bits != 0 {
+                                S::acc_add_mul(&mut c_acc, weight, left);
+                            }
+                            if left_bits != right_bits {
+                                S::acc_add_mul(&mut q_acc, weight, left - right);
+                            }
+                        } else if left_bits != right_bits {
+                            S::acc_add_mul(&mut q_acc, weight, right - left);
+                        }
+                        continue;
+                    }
+                    let end = word.bit + usize::from(word.width);
+                    let first = word.bit / pair_width;
+                    let last = (end - 1) / pair_width;
+                    let aligned_start = word.bit.next_multiple_of(pair_width);
+                    let aligned_end = end - end % pair_width;
+                    let span_start = first * pair_width;
+                    let span_width = (last - first + 1) * pair_width;
+                    let mut constant = S::SC_ZERO;
+                    let mut quadratic = S::SC_ZERO;
+                    if span_width <= 64 {
+                        let all_bits = witness.read(WordShape {
+                            bit: span_start,
+                            width: span_width as u8,
+                        });
+                        if all_bits == 0 {
+                            continue;
+                        }
+                        if aligned_start < aligned_end {
+                            let aligned_width = aligned_end - aligned_start;
+                            let aligned_mask = if aligned_width == 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << aligned_width) - 1
+                            };
+                            let bits = (all_bits >> (aligned_start - span_start)) & aligned_mask;
+                            if bits != 0 {
+                                for (table, byte) in tables[..aligned_width.div_ceil(8)]
+                                    .iter()
+                                    .zip(bits.to_le_bytes())
+                                {
+                                    if byte != 0 {
+                                        let [a, b] = table[usize::from(byte)];
+                                        constant = constant + a;
+                                        quadratic = quadratic + b;
+                                    }
+                                }
+                                if aligned_start != word.bit {
+                                    let shift = (aligned_start - word.bit) as u32;
+                                    constant = constant.scale_pow2(shift);
+                                    quadratic = quadratic.scale_pow2(shift);
+                                }
+                            }
+                        }
+                        if word.bit != aligned_start {
+                            let b0 = all_bits & pair_mask;
+                            if b0 != 0 {
+                                let [a, b] = pair_round_bits(word, span_start, b0);
+                                constant = constant + a;
+                                quadratic = quadratic + b;
+                            }
+                        }
+                        if end != aligned_end && (first != last || word.bit == aligned_start) {
+                            let blast = (all_bits >> ((last - first) * pair_width)) & pair_mask;
+                            if blast != 0 {
+                                let [a, b] = pair_round_bits(word, last * pair_width, blast);
+                                constant = constant + a;
+                                quadratic = quadratic + b;
+                            }
+                        }
                     } else {
-                        S::add_product(&mut sums[1], weight, right - left);
+                        if aligned_start < aligned_end {
+                            let aligned_width = aligned_end - aligned_start;
+                            let bits = witness.read(WordShape {
+                                bit: aligned_start,
+                                width: aligned_width as u8,
+                            });
+                            if bits != 0 {
+                                for (table, byte) in tables[..aligned_width.div_ceil(8)]
+                                    .iter()
+                                    .zip(bits.to_le_bytes())
+                                {
+                                    if byte != 0 {
+                                        let [a, b] = table[usize::from(byte)];
+                                        constant = constant + a;
+                                        quadratic = quadratic + b;
+                                    }
+                                }
+                                if aligned_start != word.bit {
+                                    let shift = (aligned_start - word.bit) as u32;
+                                    constant = constant.scale_pow2(shift);
+                                    quadratic = quadratic.scale_pow2(shift);
+                                }
+                            }
+                        }
+                        // Boundary pairs use only the bits in the word for the weights
+                        // and the whole pair for the witness evaluations.
+                        if word.bit != aligned_start {
+                            let b0 = witness.read(WordShape {
+                                bit: span_start,
+                                width: pair_width as u8,
+                            });
+                            if b0 != 0 {
+                                let [a, b] = pair_round_bits(word, span_start, b0);
+                                constant = constant + a;
+                                quadratic = quadratic + b;
+                            }
+                        }
+                        if end != aligned_end && (first != last || word.bit == aligned_start) {
+                            let blast = witness.read(WordShape {
+                                bit: last * pair_width,
+                                width: pair_width as u8,
+                            });
+                            if blast != 0 {
+                                let [a, b] = pair_round_bits(word, last * pair_width, blast);
+                                constant = constant + a;
+                                quadratic = quadratic + b;
+                            }
+                        }
                     }
-                    continue;
-                }
-                let end = word.bit + usize::from(word.width);
-                let first = word.bit / pair_width;
-                let last = (end - 1) / pair_width;
-                let aligned_start = word.bit.next_multiple_of(pair_width);
-                let aligned_end = end - end % pair_width;
-                let mut constant = S::Shifted::default();
-                let mut quadratic = S::Shifted::default();
-                if aligned_start < aligned_end {
-                    let width = aligned_end - aligned_start;
-                    let bits = witness.read(WordShape {
-                        bit: aligned_start,
-                        width: width as u8,
-                    });
-                    for (table, byte) in tables[..width.div_ceil(8)].iter().zip(bits.to_le_bytes())
-                    {
-                        let [a, b] = table[usize::from(byte)];
-                        S::add_shifted(&mut constant, a, 0);
-                        S::add_shifted(&mut quadratic, b, 0);
+                    if !S::SKIP_ZERO || constant != S::SC_ZERO {
+                        S::acc_add_mul(&mut c_acc, coefficient, constant);
                     }
-                    if aligned_start != word.bit {
-                        let shift = (aligned_start - word.bit) as u32;
-                        constant = S::shift_sum(constant, shift);
-                        quadratic = S::shift_sum(quadratic, shift);
+                    if !S::SKIP_ZERO || quadratic != S::SC_ZERO {
+                        S::acc_add_mul(&mut q_acc, coefficient, quadratic);
                     }
                 }
-                // Boundary pairs use only the bits in the word for the weights
-                // and the whole pair for the witness evaluations.
-                if word.bit != aligned_start {
-                    let ([a, b], shift) = pair_round(word, first * pair_width);
-                    S::add_shifted(&mut constant, a, shift);
-                    S::add_shifted(&mut quadratic, b, shift);
-                }
-                if end != aligned_end && (first != last || word.bit == aligned_start) {
-                    let ([a, b], shift) = pair_round(word, last * pair_width);
-                    S::add_shifted(&mut constant, a, shift);
-                    S::add_shifted(&mut quadratic, b, shift);
-                }
-                S::add_product(&mut sums[0], coefficient, S::shifted_sum(constant));
-                S::add_product(&mut sums[1], coefficient, S::shifted_sum(quadratic));
-            }
-            sums.map(S::products_sum)
-        };
-        #[cfg(feature = "multicore")]
-        let shares = self
-            .words
-            .par_chunks(SHARE)
-            .zip(coefficients.par_chunks(SHARE));
-        #[cfg(not(feature = "multicore"))]
-        let shares = self.words.chunks(SHARE).zip(coefficients.chunks(SHARE));
-        shares
-            .map(share)
-            .the_best_reduce(|| [S::SC_ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+                [c_acc, q_acc]
+            })
+            .the_best_reduce(
+                || [S::Acc::default(), S::Acc::default()],
+                |mut a, b| {
+                    S::acc_merge(&mut a[0], b[0]);
+                    S::acc_merge(&mut a[1], b[1]);
+                    a
+                },
+            );
+        [S::acc_finish(constant), S::acc_finish(quadratic)]
     }
 
     fn fold_into<S: PackedField>(
@@ -306,7 +418,7 @@ impl BitChunks {
         fold: &ChunkFold<S>,
         weights: &mut [S],
         values: &mut [S],
-    ) {
+    ) -> [S::Acc; 2] {
         let start = chunk * CHUNK_BITS;
         let end = start + CHUNK_BITS;
         let width = fold.width;
@@ -329,12 +441,33 @@ impl BitChunks {
             }
         }
         let mask = u64::MAX >> (64 - width);
-        let words = &witness.words[start / 64..end / 64];
+        let word_end = (end / 64).min(witness.words.len());
+        let words = &witness.words[start / 64..word_end];
         for (output, &word) in values.chunks_exact_mut(64 / width).zip(words) {
+            if word == 0 {
+                continue;
+            }
             for (i, value) in output.iter_mut().enumerate() {
-                *value = fold.value((word >> (i * width)) & mask);
+                let bits = (word >> (i * width)) & mask;
+                if bits != 0 {
+                    *value = fold.value(bits);
+                }
             }
         }
+        // Compute the first dense round's contribution while this chunk is L1/L2-hot.
+        let mut c = S::Acc::default();
+        let mut q = S::Acc::default();
+        let (a_pairs, a_rem) = weights.as_chunks::<2>();
+        let (b_pairs, b_rem) = values.as_chunks::<2>();
+        for (&[a0, a1], &[b0, b1]) in a_pairs.iter().zip(b_pairs) {
+            S::acc_add_mul(&mut c, a0, b0);
+            S::acc_add_mul(&mut q, a1 - a0, b1 - b0);
+        }
+        if let (Some(&a0), Some(&b0)) = (a_rem.first(), b_rem.first()) {
+            S::acc_add_mul(&mut c, a0, b0);
+            S::acc_add_mul(&mut q, S::SC_ZERO - a0, S::SC_ZERO - b0);
+        }
+        [c, q]
     }
 
     pub(super) fn prove<S: PackedField>(
@@ -350,12 +483,32 @@ impl BitChunks {
             let [a, b] = masks.get(round).copied().unwrap_or([S::SC_ZERO; 2]);
             [constant + a, quadratic + b]
         };
+        // Find the active prefix of chunks where either a word or a witness bit
+        // is nonzero. All higher chunks are identically zero in both tables.
+        let last_word_chunk = self
+            .offsets
+            .iter()
+            .rposition(|range| !range.is_empty())
+            .map_or(0, |i| i + 1);
+        let last_witness_word = witness
+            .words
+            .iter()
+            .rposition(|&w| w != 0)
+            .map_or(0, |i| i + 1);
+        let last_witness_chunk = (last_witness_word * 64).div_ceil(CHUNK_BITS);
+        debug_assert!(!self.offsets.is_empty() && last_witness_chunk <= self.offsets.len());
+        let active_chunks = last_word_chunk
+            .max(last_witness_chunk)
+            .clamp(1, self.offsets.len());
+        let active_bits = (active_chunks * CHUNK_BITS).min(1 << self.log);
+        let active_log = active_bits.next_power_of_two().ilog2() as usize;
+
         let low_rounds = if crate::lowmem::active() {
             MAX_PACKED_ROUNDS.min(self.log)
         } else {
-            self.log
+            active_log
                 .saturating_sub(S::DENSE_LOG)
-                .clamp(1, PACKED_ROUNDS)
+                .clamp(1, MAX_PACKED_ROUNDS.min(self.log))
         };
         let first = self.first_round(coefficients, witness);
         let (round, at) = prove_round(message(0, first), transcript);
@@ -372,49 +525,171 @@ impl BitChunks {
         }
         let fold = ChunkFold::new(&point);
         let len = CHUNK_BITS / fold.width;
-        let mut left = vec![S::SC_ZERO; len * self.offsets.len()];
+        let mut left = vec![S::SC_ZERO; len * active_chunks];
         let mut right = vec![S::SC_ZERO; left.len()];
         #[cfg(feature = "multicore")]
         let chunks = left.par_chunks_mut(len).zip(right.par_chunks_mut(len));
         #[cfg(not(feature = "multicore"))]
         let chunks = left.chunks_mut(len).zip(right.chunks_mut(len));
-        chunks.enumerate().for_each(|(chunk, (a, b))| {
-            self.fold_into(chunk, coefficients, witness, &fold, a, b);
-        });
-        let (tail, coordinates, values) =
+        let [c0_acc, c2_acc] = chunks
+            .enumerate()
+            .map(|(chunk, (a, b))| self.fold_into(chunk, coefficients, witness, &fold, a, b))
+            .the_best_reduce(
+                || [S::Acc::default(), S::Acc::default()],
+                |mut a, b| {
+                    S::acc_merge(&mut a[0], b[0]);
+                    S::acc_merge(&mut a[1], b[1]);
+                    a
+                },
+            );
+        let first_dense = [S::acc_finish(c0_acc), S::acc_finish(c2_acc)];
+        let total_dense_rounds = self.log - low_rounds;
+        let (tail, coordinates, values) = if left.is_empty() {
             prove_dot_with(left, right, claim, transcript, |round, coefficients| {
                 message(low_rounds + round, coefficients)
-            })?;
+            })?
+        } else {
+            prove_dot_packed(
+                left,
+                right,
+                first_dense,
+                total_dense_rounds,
+                claim,
+                transcript,
+                |round, coefficients| message(low_rounds + round, coefficients),
+            )?
+        };
         rounds.extend(tail);
         point.extend(coordinates);
         Ok((rounds, point, values))
     }
 }
 
-/// The coefficients of a pair of groups, and the power of two they are still
-/// to be multiplied by.
-#[inline(always)]
-fn pair_round<S: PackedField>(
-    boundaries: &Option<BoundaryResponses<S>>,
-    fold: &ChunkFold<S>,
-    witness: &Packed,
-    word: WordShape,
-    start: usize,
-) -> ([S; 2], u32) {
-    match boundaries {
-        Some(responses) => (
-            responses.round(word, start, witness),
-            start.saturating_sub(word.bit) as u32,
-        ),
-        None => (fold.pair_round(word, start, witness), 0),
+/// Parallel `fold_dot_round_into` using `S::Acc` to avoid per-product reduction.
+fn fold_dot_round_into_acc<S: PackedField>(
+    left: &[S],
+    right: &[S],
+    folded: &mut [Vec<S>; 2],
+    at: S,
+) -> [S; 2] {
+    const CHUNK: usize = 2048;
+    let next = left.len().div_ceil(2);
+    let [folded_left, folded_right] = folded;
+    for table in [&mut *folded_left, &mut *folded_right] {
+        table.truncate(next);
+        table.resize(next, S::SC_ZERO);
     }
+    let round = |(chunk, (a, b)): (usize, (&mut [S], &mut [S]))| {
+        let start = 2 * chunk * CHUNK;
+        let end = (start + 2 * a.len()).min(left.len());
+        let l_src = &left[start..end];
+        let r_src = &right[start..end];
+        let mut c = S::Acc::default();
+        let mut q = S::Acc::default();
+        let n = a.len();
+        let pairs = n / 2;
+        for i in 0..pairs {
+            let j = 4 * i;
+            let a0 = l_src[j] + at * (l_src[j + 1] - l_src[j]);
+            let b0 = r_src[j] + at * (r_src[j + 1] - r_src[j]);
+            let a1 = l_src[j + 2]
+                + at * (l_src.get(j + 3).copied().unwrap_or(S::SC_ZERO) - l_src[j + 2]);
+            let b1 = r_src[j + 2]
+                + at * (r_src.get(j + 3).copied().unwrap_or(S::SC_ZERO) - r_src[j + 2]);
+            a[2 * i] = a0;
+            a[2 * i + 1] = a1;
+            b[2 * i] = b0;
+            b[2 * i + 1] = b1;
+            S::acc_add_mul(&mut c, a0, b0);
+            S::acc_add_mul(&mut q, a1 - a0, b1 - b0);
+        }
+        if n & 1 != 0 {
+            let i = n - 1;
+            let j = 2 * i;
+            let a0 = l_src[j] + at * (l_src.get(j + 1).copied().unwrap_or(S::SC_ZERO) - l_src[j]);
+            let b0 = r_src[j] + at * (r_src.get(j + 1).copied().unwrap_or(S::SC_ZERO) - r_src[j]);
+            a[i] = a0;
+            b[i] = b0;
+            S::acc_add_mul(&mut c, a0, b0);
+            S::acc_add_mul(&mut q, S::SC_ZERO - a0, S::SC_ZERO - b0);
+        }
+        [c, q]
+    };
+    #[cfg(feature = "multicore")]
+    let chunks = folded_left
+        .par_chunks_mut(CHUNK)
+        .zip(folded_right.par_chunks_mut(CHUNK));
+    #[cfg(not(feature = "multicore"))]
+    let chunks = folded_left
+        .chunks_mut(CHUNK)
+        .zip(folded_right.chunks_mut(CHUNK));
+    let [c, q] = chunks.enumerate().map(round).the_best_reduce(
+        || [S::Acc::default(), S::Acc::default()],
+        |mut a, b| {
+            S::acc_merge(&mut a[0], b[0]);
+            S::acc_merge(&mut a[1], b[1]);
+            a
+        },
+    );
+    [S::acc_finish(c), S::acc_finish(q)]
+}
+
+fn prove_dot_packed<S: PackedField>(
+    mut left: Vec<S>,
+    mut right: Vec<S>,
+    first_coefficients: [S; 2],
+    total_rounds: usize,
+    mut claim: S,
+    transcript: &mut Blake2sTranscript,
+    mut message: impl FnMut(usize, [S; 2]) -> [S; 2],
+) -> Result<Sumcheck<S>, &'static str> {
+    const SHORT_ROUND: usize = 1 << 14;
+    let mut rounds = Vec::with_capacity(total_rounds);
+    let mut point = Vec::with_capacity(total_rounds);
+    let serial = crate::multicore::current_num_threads() == 1;
+    let mut folded = [Vec::new(), Vec::new()];
+    let mut coefficients = first_coefficients;
+    while left.len() > 1 && rounds.len() < total_rounds {
+        let (round, at) = prove_round(message(rounds.len(), coefficients), transcript);
+        claim = eval_round(claim, coefficients, at);
+        if serial || left.len() <= SHORT_ROUND {
+            coefficients = fold_dot_round(&mut left, &mut right, at);
+        } else {
+            coefficients = fold_dot_round_into_acc(&left, &right, &mut folded, at);
+            core::mem::swap(&mut left, &mut folded[0]);
+            core::mem::swap(&mut right, &mut folded[1]);
+        }
+        rounds.push(round);
+        point.push(at);
+    }
+    let mut l0 = left.first().copied().unwrap_or(S::SC_ZERO);
+    let mut r0 = right.first().copied().unwrap_or(S::SC_ZERO);
+    // Any remaining rounds fold a single nonzero entry against implicit zero upper halves.
+    while rounds.len() < total_rounds {
+        let prod = l0 * r0;
+        let coeffs = [prod, prod];
+        let (round, at) = prove_round(message(rounds.len(), coeffs), transcript);
+        claim = eval_round(claim, coeffs, at);
+        let one_minus_at = S::SC_ONE - at;
+        l0 = l0 * one_minus_at;
+        r0 = r0 * one_minus_at;
+        rounds.push(round);
+        point.push(at);
+    }
+    let terminal = [l0, r0];
+    if claim != terminal[0] * terminal[1] {
+        return Err("batched constraints fail");
+    }
+    Ok((rounds, point, terminal))
 }
 
 /// With the low coordinates fixed, a packed group is evaluated
 /// directly from its bits and each word interval from its geometric weights.
 struct ChunkFold<S> {
     width: usize,
-    interval: Vec<Vec<S>>,
+    eq: [S; 1 << MAX_PACKED_ROUNDS],
+    interval_stride: usize,
+    interval: Vec<S>,
     shifted_prefix: Vec<[S; 64]>,
     patterns: Vec<Vec<S>>,
 }
@@ -422,23 +697,27 @@ struct ChunkFold<S> {
 impl<S: PackedField> ChunkFold<S> {
     fn new(point: &[S]) -> Self {
         assert!((1..=MAX_PACKED_ROUNDS).contains(&point.len()));
-        let eq = eq_table(point);
-        let width = eq.len();
-        let mut interval = vec![vec![S::SC_ZERO; width + 1]; width];
+        let eq_vec = eq_table(point);
+        let width = eq_vec.len();
+        let mut eq = [S::SC_ZERO; 1 << MAX_PACKED_ROUNDS];
+        eq[..width].copy_from_slice(&eq_vec);
+        let interval_stride = width + 1;
+        let mut interval = vec![S::SC_ZERO; width * interval_stride];
         for start in 0..width {
-            for (i, &weight) in eq[start..].iter().enumerate() {
-                interval[start][i + 1] = interval[start][i] + scale(weight, 1 << i);
+            let base = start * interval_stride;
+            for (i, &weight) in eq_vec[start..].iter().enumerate() {
+                interval[base + i + 1] = interval[base + i] + scale(weight, 1 << i);
             }
         }
         let mut shifted_prefix = vec![[S::SC_ZERO; 64]; width + 1];
-        for (weights, &prefix) in shifted_prefix.iter_mut().zip(&interval[0]) {
+        for (weights, &prefix) in shifted_prefix.iter_mut().zip(&interval[..interval_stride]) {
             let mut value = prefix;
             for weight in weights {
                 *weight = value;
                 value = value + value;
             }
         }
-        let patterns = eq
+        let patterns = eq_vec
             .chunks(8)
             .map(|byte| {
                 let mut patterns = vec![S::SC_ZERO; 1 << byte.len()];
@@ -452,6 +731,8 @@ impl<S: PackedField> ChunkFold<S> {
             .collect();
         Self {
             width,
+            eq,
+            interval_stride,
             interval,
             shifted_prefix,
             patterns,
@@ -488,37 +769,90 @@ impl<S: PackedField> ChunkFold<S> {
         tables
     }
 
-    fn pair_round(&self, word: WordShape, start: usize, witness: &Packed) -> [S; 2] {
+    #[inline(always)]
+    fn pair_round_bits(&self, word: WordShape, start: usize, bits: u64) -> [S; 2] {
         let width = self.width;
-        let bits = witness.read(WordShape {
-            bit: start,
-            width: (2 * width) as u8,
-        });
+        if bits == 0 {
+            return [S::SC_ZERO; 2];
+        }
         let a = self.group_weight(word, start);
         let b = self.group_weight(word, start + width);
-        let left = self.value(bits & ((1 << width) - 1));
-        let right = self.value(bits >> width);
-        [a * left, (b - a) * (right - left)]
-    }
-
-    #[inline]
-    fn value(&self, bits: u64) -> S {
-        let bytes = bits.to_le_bytes();
-        let mut value = self.patterns[0][usize::from(bytes[0])];
-        for (byte, table) in bytes[1..].iter().zip(&self.patterns[1..]) {
-            value = value + table[usize::from(*byte)];
+        let left_bits = bits & (u64::MAX >> (64 - width));
+        let right_bits = bits >> width;
+        let left = if left_bits == 0 {
+            S::SC_ZERO
+        } else if width <= 8 {
+            self.patterns[0][left_bits as usize]
+        } else {
+            self.value(left_bits)
+        };
+        let right = if right_bits == 0 {
+            S::SC_ZERO
+        } else if right_bits == left_bits {
+            left
+        } else if width <= 8 {
+            self.patterns[0][right_bits as usize]
+        } else {
+            self.value(right_bits)
+        };
+        if S::SKIP_ZERO && a == S::SC_ZERO {
+            if left_bits == right_bits {
+                [S::SC_ZERO; 2]
+            } else {
+                [S::SC_ZERO, b * (right - left)]
+            }
+        } else if S::SKIP_ZERO && b == S::SC_ZERO {
+            let c = if left_bits == 0 { S::SC_ZERO } else { a * left };
+            if left_bits == right_bits {
+                [c, S::SC_ZERO]
+            } else if right_bits == 0 {
+                [c, c]
+            } else {
+                [c, a * (left - right)]
+            }
+        } else {
+            let c = if left_bits == 0 { S::SC_ZERO } else { a * left };
+            let q = if left_bits == right_bits {
+                S::SC_ZERO
+            } else {
+                (b - a) * (right - left)
+            };
+            [c, q]
         }
-        value
     }
 
-    #[inline]
+    #[inline(always)]
+    fn value(&self, bits: u64) -> S {
+        match self.patterns.len() {
+            1 => self.patterns[0][bits as usize],
+            2 => {
+                self.patterns[0][(bits & 0xff) as usize]
+                    + self.patterns[1][((bits >> 8) & 0xff) as usize]
+            }
+            4 => {
+                let b = bits.to_le_bytes();
+                (self.patterns[0][usize::from(b[0])] + self.patterns[1][usize::from(b[1])])
+                    + (self.patterns[2][usize::from(b[2])] + self.patterns[3][usize::from(b[3])])
+            }
+            _ => {
+                let bytes = bits.to_le_bytes();
+                let mut value = self.patterns[0][usize::from(bytes[0])];
+                for (byte, table) in bytes[1..].iter().zip(&self.patterns[1..]) {
+                    value = value + table[usize::from(*byte)];
+                }
+                value
+            }
+        }
+    }
+
+    #[inline(always)]
     fn group_weight(&self, word: WordShape, start: usize) -> S {
         let lo = start.max(word.bit);
         let hi = (start + self.width).min(word.bit + usize::from(word.width));
         if lo >= hi {
             S::SC_ZERO
         } else if start <= word.bit {
-            self.interval[lo - start][hi - lo]
+            self.interval[(lo - start) * self.interval_stride + (hi - lo)]
         } else {
             self.shifted_prefix[hi - lo][lo - word.bit]
         }
@@ -535,7 +869,9 @@ struct BoundaryResponses<S> {
 impl<S: PackedField> BoundaryResponses<S> {
     fn new(fold: &ChunkFold<S>) -> Option<Self> {
         let width = fold.width;
-        if width > u8::BITS as usize {
+        // At width = 8 the table would allocate 1.1 MiB single-threaded and
+        // miss L1; `pair_round` uses the 4 KiB L1-resident pattern table directly.
+        if width > 4 {
             return None;
         }
         let patterns = 1 << width;
@@ -565,49 +901,62 @@ impl<S: PackedField> BoundaryResponses<S> {
         Some(Self { width, entries })
     }
 
-    /// The round coefficients of the pair at `start`, short of the power of
-    /// two that a word starting before the pair multiplies them by.
     #[inline(always)]
-    fn round(&self, word: WordShape, start: usize, witness: &Packed) -> [S; 2] {
+    fn round_bits(&self, word: WordShape, start: usize, bits: usize) -> [S; 2] {
+        if bits == 0 {
+            return [S::SC_ZERO; 2];
+        }
         let pair = 2 * self.width;
         let lo = word.bit.saturating_sub(start);
         let hi = (word.bit + usize::from(word.width) - start).min(pair);
-        let bits = witness.read(WordShape {
-            bit: start,
-            width: pair as u8,
-        }) as usize;
         let patterns = 1 << self.width;
         let offset = (hi * (hi - 1) / 2 + lo) * patterns;
         let [constant, left] = self.entries[offset + (bits & (patterns - 1))];
         let [_, right] = self.entries[offset + (bits >> self.width)];
-        [constant, right - left]
+        let quadratic = right - left;
+        if start > word.bit {
+            let shift = (start - word.bit) as u32;
+            [constant.scale_pow2(shift), quadratic.scale_pow2(shift)]
+        } else {
+            [constant, quadratic]
+        }
     }
+}
+
+#[inline(always)]
+fn read_swapped(witness: &Packed, at: WordShape) -> u64 {
+    const EVEN: u64 = 0x5555_5555_5555_5555;
+    let swap = |w: u64| ((w & EVEN) << 1) | ((w & !EVEN) >> 1);
+    let index = at.bit / 64;
+    let shift = at.bit % 64;
+    let lo = swap(witness.words[index]) >> shift;
+    let hi = if shift + usize::from(at.width) > 64 {
+        swap(witness.words[index + 1]) << (64 - shift)
+    } else {
+        0
+    };
+    (lo | hi) & (u64::MAX >> (64 - usize::from(at.width)))
 }
 
 pub(super) trait PackedField: SumcheckField {
     const DENSE_LOG: usize;
     const SKIP_ZERO: bool;
-    /// A short sum of elements times powers of two, reduced once.
-    type Shifted: Copy + Default;
-    /// A sum of products, reduced once.
-    type Products: Copy + Default + Send;
+    type Acc: Copy + Default + Send;
     fn from_word(value: u64) -> Self;
     fn scale_integer(self, factor: i128) -> Self;
-    /// Add `value * 2^shift`, for a shift below 64.
-    fn add_shifted(sum: &mut Self::Shifted, value: Self, shift: u32);
-    /// Multiply a sum by `2^shift`, for a shift below 64.
-    fn shift_sum(sum: Self::Shifted, shift: u32) -> Self::Shifted;
-    fn shifted_sum(sum: Self::Shifted) -> Self;
-    fn add_product(sum: &mut Self::Products, a: Self, b: Self);
-    /// Add `a` times the integer `by`.
-    fn add_scaled(sum: &mut Self::Products, a: Self, by: u64);
-    fn products_sum(sum: Self::Products) -> Self;
+    fn scale_pow2(self, shift: u32) -> Self;
+    fn acc_add(acc: &mut Self::Acc, value: Self);
+    fn acc_add_scaled_u64(acc: &mut Self::Acc, value: Self, factor: u64);
+    fn acc_add_mul(acc: &mut Self::Acc, lhs: Self, rhs: Self);
+    fn acc_merge(acc: &mut Self::Acc, other: Self::Acc);
+    fn acc_finish(acc: Self::Acc) -> Self;
 }
 
 #[cfg(test)]
 impl PackedField for Fp {
     const DENSE_LOG: usize = 17;
     const SKIP_ZERO: bool = false;
+    type Acc = Self;
 
     fn from_word(value: u64) -> Self {
         Self::from(value)
@@ -618,38 +967,36 @@ impl PackedField for Fp {
         self * if factor < 0 { -magnitude } else { magnitude }
     }
 
-    type Shifted = Self;
-    type Products = Self;
-
-    fn add_shifted(sum: &mut Self, value: Self, shift: u32) {
-        *sum += value * Self::from_u128(1 << shift);
+    fn scale_pow2(self, shift: u32) -> Self {
+        self * Self::from_u128(1u128 << shift)
     }
 
-    fn shift_sum(sum: Self, shift: u32) -> Self {
-        sum * Self::from_u128(1 << shift)
+    fn acc_add(acc: &mut Self::Acc, value: Self) {
+        *acc += value;
     }
 
-    fn shifted_sum(sum: Self) -> Self {
-        sum
+    fn acc_add_scaled_u64(acc: &mut Self::Acc, value: Self, factor: u64) {
+        *acc += value * Self::from(factor);
     }
 
-    fn add_product(sum: &mut Self, a: Self, b: Self) {
-        *sum += a * b;
+    fn acc_add_mul(acc: &mut Self::Acc, lhs: Self, rhs: Self) {
+        *acc += lhs * rhs;
     }
 
-    fn add_scaled(sum: &mut Self, a: Self, by: u64) {
-        *sum += a * Self::from(by);
+    fn acc_merge(acc: &mut Self::Acc, other: Self::Acc) {
+        *acc += other;
     }
 
-    fn products_sum(sum: Self) -> Self {
-        sum
+    fn acc_finish(acc: Self::Acc) -> Self {
+        acc
     }
 }
 
 impl PackedField for Fq2 {
-    // Use the dense fold sooner for the cheaper two-coordinate field.
+    // Keep dense tables around 2^18 active entries (4 low rounds at 2.2M bits).
     const DENSE_LOG: usize = 18;
     const SKIP_ZERO: bool = true;
+    type Acc = Fq2Acc;
 
     fn from_word(value: u64) -> Self {
         Self::from_coordinates([u128::from(value), 0])
@@ -664,39 +1011,34 @@ impl PackedField for Fq2 {
         }
     }
 
-    type Shifted = [u128; 2];
-    type Products = Fq2Products;
-
-    #[inline]
-    fn add_shifted(sum: &mut [u128; 2], value: Self, shift: u32) {
-        Self::add_shifted(sum, value, shift);
+    #[inline(always)]
+    fn scale_pow2(self, shift: u32) -> Self {
+        Fq2::scale_pow2(self, shift)
     }
 
-    #[inline]
-    fn shift_sum(sum: [u128; 2], shift: u32) -> [u128; 2] {
-        let mut shifted = [0; 2];
-        Self::add_shifted(&mut shifted, Self::from_coordinates(sum), shift);
-        shifted
+    #[inline(always)]
+    fn acc_add(acc: &mut Self::Acc, value: Self) {
+        acc.add_fq2(value);
     }
 
-    #[inline]
-    fn shifted_sum(sum: [u128; 2]) -> Self {
-        Self::from_coordinates(sum)
+    #[inline(always)]
+    fn acc_add_scaled_u64(acc: &mut Self::Acc, value: Self, factor: u64) {
+        acc.add_scaled_u64(value, factor);
     }
 
-    #[inline]
-    fn add_product(sum: &mut Fq2Products, a: Self, b: Self) {
-        sum.add(a, b);
+    #[inline(always)]
+    fn acc_add_mul(acc: &mut Self::Acc, lhs: Self, rhs: Self) {
+        acc.add_mul(lhs, rhs);
     }
 
-    #[inline]
-    fn add_scaled(sum: &mut Fq2Products, a: Self, by: u64) {
-        sum.add_scaled(a, by);
+    #[inline(always)]
+    fn acc_merge(acc: &mut Self::Acc, other: Self::Acc) {
+        acc.merge(other);
     }
 
-    #[inline]
-    fn products_sum(sum: Fq2Products) -> Self {
-        sum.sum()
+    #[inline(always)]
+    fn acc_finish(acc: Self::Acc) -> Self {
+        acc.finish()
     }
 }
 

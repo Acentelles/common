@@ -14,13 +14,34 @@ impl Fq {
     pub(crate) const ZERO: Self = Self(0);
     pub(crate) const ONE: Self = Self(1);
 
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
     pub(crate) fn from_integer(value: u128) -> Self {
         // 2^64 is 59 modulo q.
         Self::reduce_folded(u128::from(value as u64) + u128::from(RADIX_RESIDUE) * (value >> 64))
     }
 
+    /// Reduce `(lo + (hi << 32)) mod q` when `hi < 2^57`.
+    #[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline(always)]
+    pub(crate) fn from_shifted_u64s(lo: u64, hi: u64) -> Self {
+        debug_assert!(hi < (1u64 << 57));
+        let (s, c1) = lo.overflowing_add(hi << 32);
+        let top = (hi >> 32) + u64::from(c1);
+        let (r, c2) = s.overflowing_add(top * RADIX_RESIDUE);
+        Self(if c2 || r >= MODULUS {
+            r.wrapping_sub(MODULUS)
+        } else {
+            r
+        })
+    }
+
     /// The high part of an already folded product sum is at most 179.
-    #[inline]
+    #[inline(always)]
     fn reduce_folded(value: u128) -> Self {
         let (sum, carry) = (value as u64).overflowing_add((value >> 64) as u64 * RADIX_RESIDUE);
         Self(if carry || sum >= MODULUS {
@@ -30,15 +51,38 @@ impl Fq {
         })
     }
 
+    /// Multiply by `2^shift` modulo q.
+    #[inline(always)]
+    pub(crate) fn scale_pow2(self, shift: u32) -> Self {
+        debug_assert!(shift <= 64);
+        if shift == 0 {
+            return self;
+        }
+        // For shift <= 57, `hi * 59 < 59 * 2^57 < 2^63`, so when `lo + hi * 59`
+        // overflows u64, `sum < 2^63 < MODULUS - 59` and one subtraction suffices.
+        if shift <= 57 {
+            let lo = self.0 << shift;
+            let hi = self.0 >> (64 - shift);
+            let (sum, carry) = lo.overflowing_add(hi * RADIX_RESIDUE);
+            return Self(if carry || sum >= MODULUS {
+                sum.wrapping_sub(MODULUS)
+            } else {
+                sum
+            });
+        }
+        Self::from_integer(u128::from(self.0) << shift)
+    }
+
     /// Reduce two unreduced products together, doubling the second for
     /// the real coordinate in the basis with u² = 2.
-    #[inline]
+    #[inline(always)]
     fn sum_products<const SHIFT: u32>(a: u128, b: u128) -> Self {
         let low = u128::from(a as u64) + (u128::from(b as u64) << SHIFT);
         let high = (a >> 64) + ((b >> 64) << SHIFT);
         Self::reduce_folded(low + u128::from(RADIX_RESIDUE) * high)
     }
 
+    #[inline(always)]
     fn from_canonical(value: u64) -> Option<Self> {
         (value < MODULUS).then_some(Self(value))
     }
@@ -47,6 +91,7 @@ impl Fq {
 impl Add for Fq {
     type Output = Self;
 
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self {
         let (sum, carry) = self.0.overflowing_add(rhs.0);
         Self(if carry || sum >= MODULUS {
@@ -60,6 +105,7 @@ impl Add for Fq {
 impl Sub for Fq {
     type Output = Self;
 
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         let (difference, borrow) = self.0.overflowing_sub(rhs.0);
         Self(if borrow {
@@ -73,6 +119,7 @@ impl Sub for Fq {
 impl Mul for Fq {
     type Output = Self;
 
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self::from_integer(u128::from(self.0) * u128::from(rhs.0))
     }
@@ -88,38 +135,44 @@ impl Fq2 {
     pub(crate) const ZERO: Self = Self([Fq::ZERO; 2]);
     pub(crate) const ONE: Self = Self([Fq::ONE, Fq::ZERO]);
 
+    #[inline(always)]
     pub(crate) fn from_coordinates(coordinates: [u128; 2]) -> Self {
         Self(coordinates.map(Fq::from_integer))
     }
 
+    #[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline(always)]
+    pub(crate) fn from_shifted_u64s(r_lo: u64, r_hi: u64, i_lo: u64, i_hi: u64) -> Self {
+        Self([
+            Fq::from_shifted_u64s(r_lo, r_hi),
+            Fq::from_shifted_u64s(i_lo, i_hi),
+        ])
+    }
+
+    #[inline(always)]
     pub(crate) fn coordinates(self) -> [u128; 2] {
         self.0.map(|value| u128::from(value.0))
     }
 
     #[inline(always)]
     pub(crate) const fn raw_coordinates(self) -> [u64; 2] {
-        [self.0[0].0, self.0[1].0]
+        [self.0[0].raw(), self.0[1].raw()]
     }
 
+    #[inline(always)]
     pub(crate) fn scale(self, by: u128) -> Self {
         let by = Fq::from_integer(by);
         Self(self.0.map(|coordinate| coordinate * by))
     }
 
-    pub(crate) fn double(self) -> Self {
-        self + self
+    #[inline(always)]
+    pub(crate) fn scale_pow2(self, shift: u32) -> Self {
+        Self([self.0[0].scale_pow2(shift), self.0[1].scale_pow2(shift)])
     }
 
-    /// Add `value * 2^shift` to a sum that [`Self::from_coordinates`] reduces.
-    /// The shift is below 64. Each term adds less than 2^70 to a coordinate.
-    #[inline]
-    pub(crate) fn add_shifted(sum: &mut [u128; 2], value: Self, shift: u32) {
-        debug_assert!(shift < u64::BITS);
-        for (sum, coordinate) in sum.iter_mut().zip(value.0) {
-            let shifted = u128::from(coordinate.0) << shift;
-            // 2^64 is 59 modulo q.
-            *sum += u128::from(shifted as u64) + u128::from(RADIX_RESIDUE) * (shifted >> 64);
-        }
+    #[inline(always)]
+    pub(crate) fn double(self) -> Self {
+        self + self
     }
 
     pub(crate) fn to_bytes(self) -> [u8; 16] {
@@ -150,6 +203,7 @@ impl Fq2 {
 }
 
 impl From<Fq> for Fq2 {
+    #[inline(always)]
     fn from(value: Fq) -> Self {
         Self([value, Fq::ZERO])
     }
@@ -158,6 +212,7 @@ impl From<Fq> for Fq2 {
 impl Add for Fq2 {
     type Output = Self;
 
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self {
         let [a, b] = self.0;
         let [c, d] = rhs.0;
@@ -168,6 +223,7 @@ impl Add for Fq2 {
 impl Sub for Fq2 {
     type Output = Self;
 
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         let [a, b] = self.0;
         let [c, d] = rhs.0;
@@ -178,6 +234,7 @@ impl Sub for Fq2 {
 impl Mul for Fq2 {
     type Output = Self;
 
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         let [a, b] = self.0.map(|value| u128::from(value.0));
         let [c, d] = rhs.0.map(|value| u128::from(value.0));
@@ -188,98 +245,78 @@ impl Mul for Fq2 {
     }
 }
 
-/// A sum of products of [`Fq2`] elements that is reduced once.
+/// Unreduced accumulator for sums of `Fq2` elements and products.
 ///
-/// Each coordinate keeps the low and the high halves of its products apart,
-/// so a sum holds 2^60 products.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Fq2Products([[u128; 2]; 2]);
+/// Splits each 128-bit product into its low and high 64-bit limbs and sums
+/// them independently in `u128`s, deferring reduction modulo `2^64 - 59`
+/// until [`Self::finish`]. Holds over `2^62` products without overflow.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fq2Acc {
+    r_lo: u128,
+    r_hi: u128,
+    i_lo: u128,
+    i_hi: u128,
+}
 
-impl Fq2Products {
-    #[inline]
-    pub(crate) fn add(&mut self, a: Fq2, b: Fq2) {
-        let [a, b] = [a, b].map(|value| value.0.map(|coordinate| u128::from(coordinate.0)));
-        let [real, imaginary] = &mut self.0;
-        // u² = 2, so the product of the second coordinates counts twice.
-        for (product, times) in [(a[0] * b[0], 1), (a[1] * b[1], 2)] {
-            real[0] += u128::from(product as u64) * times;
-            real[1] += (product >> 64) * times;
-        }
-        for product in [a[0] * b[1], a[1] * b[0]] {
-            imaginary[0] += u128::from(product as u64);
-            imaginary[1] += product >> 64;
-        }
+impl Fq2Acc {
+    #[inline(always)]
+    pub(crate) fn add_fq2(&mut self, value: Fq2) {
+        self.r_lo += u128::from(value.0[0].0);
+        self.i_lo += u128::from(value.0[1].0);
     }
 
-    /// Add `a` times the integer `by`.
-    #[inline]
-    pub(crate) fn add_scaled(&mut self, a: Fq2, by: u64) {
-        for (sum, coordinate) in self.0.iter_mut().zip(a.0) {
-            let product = u128::from(coordinate.0) * u128::from(by);
-            sum[0] += u128::from(product as u64);
-            sum[1] += product >> 64;
-        }
+    #[inline(always)]
+    pub(crate) fn add_scaled_u64(&mut self, value: Fq2, by: u64) {
+        let by = u128::from(by);
+        let r = u128::from(value.0[0].0) * by;
+        let i = u128::from(value.0[1].0) * by;
+        self.r_lo += u128::from(r as u64);
+        self.r_hi += r >> 64;
+        self.i_lo += u128::from(i as u64);
+        self.i_hi += i >> 64;
     }
 
-    #[inline]
-    pub(crate) fn sum(self) -> Fq2 {
-        Fq2(self.0.map(|[low, high]| {
-            // The halves are below 2^124, and 2^64 is 59 modulo q.
-            let high = Fq::from_integer(high);
-            Fq::from_integer(low + u128::from(RADIX_RESIDUE) * u128::from(high.0))
-        }))
+    #[inline(always)]
+    pub(crate) fn add_mul(&mut self, lhs: Fq2, rhs: Fq2) {
+        let [a, b] = lhs.raw_coordinates();
+        let [c, d] = rhs.raw_coordinates();
+        let ac = u128::from(a) * u128::from(c);
+        let bd = u128::from(b) * u128::from(d);
+        let ad = u128::from(a) * u128::from(d);
+        let bc = u128::from(b) * u128::from(c);
+        self.r_lo += u128::from(ac as u64) + (u128::from(bd as u64) << 1);
+        self.r_hi += (ac >> 64) + ((bd >> 64) << 1);
+        self.i_lo += u128::from(ad as u64) + u128::from(bc as u64);
+        self.i_hi += (ad >> 64) + (bc >> 64);
+    }
+
+    #[inline(always)]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.r_lo += other.r_lo;
+        self.r_hi += other.r_hi;
+        self.i_lo += other.i_lo;
+        self.i_hi += other.i_hi;
+    }
+
+    #[inline(always)]
+    fn reduce_pair(lo: u128, hi: u128) -> Fq {
+        let lo_q = Fq::from_integer(lo);
+        let hi_q = Fq::from_integer(hi);
+        Fq::from_integer(u128::from(lo_q.0) + u128::from(hi_q.0) * u128::from(RADIX_RESIDUE))
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(self) -> Fq2 {
+        Fq2([
+            Self::reduce_pair(self.r_lo, self.r_hi),
+            Self::reduce_pair(self.i_lo, self.i_hi),
+        ])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn deferred_sums_match_reduced_arithmetic() {
-        let edge = [0, 1, MODULUS / 2, MODULUS - 1];
-        let mut values = Vec::new();
-        for a in edge {
-            for b in edge {
-                values.push(Fq2([Fq(a), Fq(b)]));
-            }
-        }
-        let mut products = Fq2Products::default();
-        let mut expected = Fq2::ZERO;
-        // Many of the largest products, so the halves grow past 64 bits.
-        for round in 0..300 {
-            for (i, &a) in values.iter().enumerate() {
-                let b = values[(i * 7 + round) % values.len()];
-                products.add(a, b);
-                expected = expected + a * b;
-            }
-        }
-        assert_eq!(products.sum(), expected);
-        assert_eq!(Fq2Products::default().sum(), Fq2::ZERO);
-
-        let mut scaled = Fq2Products::default();
-        let mut expected = Fq2::ZERO;
-        for round in 0..300u64 {
-            for &a in &values {
-                let by = [0, 1, round, u64::MAX][(round % 4) as usize];
-                scaled.add_scaled(a, by);
-                expected = expected + a.scale(u128::from(by));
-            }
-        }
-        assert_eq!(scaled.sum(), expected);
-
-        for shift in [0, 1, 31, 32, 63] {
-            let mut sum = [0u128; 2];
-            let mut expected = Fq2::ZERO;
-            for _ in 0..40 {
-                for &value in &values {
-                    Fq2::add_shifted(&mut sum, value, shift);
-                    expected = expected + value.scale(1 << shift);
-                }
-            }
-            assert_eq!(Fq2::from_coordinates(sum), expected, "shift {shift}");
-        }
-    }
 
     #[test]
     fn base_field_matches_integer_modular_arithmetic() {
@@ -295,6 +332,12 @@ mod tests {
             }
         }
         assert_eq!(u128::from(Fq::from_integer(u128::MAX).0), u128::MAX % q);
+        for lo in [0u64, 1, MODULUS - 1, MODULUS, u64::MAX] {
+            for hi in [0u64, 1, (1u64 << 32) - 1, 1u64 << 56, (1u64 << 57) - 1] {
+                let exact = (u128::from(lo) + (u128::from(hi) << 32)) % q;
+                assert_eq!(u128::from(Fq::from_shifted_u64s(lo, hi).0), exact);
+            }
+        }
     }
 
     #[test]
@@ -350,5 +393,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scale_pow2_and_acc_match_exact_arithmetic() {
+        let values = [
+            Fq::ZERO,
+            Fq::ONE,
+            Fq(2),
+            Fq(MODULUS / 2),
+            Fq(MODULUS - 2),
+            Fq(MODULUS - 1),
+        ];
+        for v in values {
+            for shift in 0..64 {
+                assert_eq!(
+                    v.scale_pow2(shift),
+                    v * Fq::from_integer(1u128 << shift),
+                    "v={} shift={shift}",
+                    v.0
+                );
+            }
+        }
+        let mut acc = Fq2Acc::default();
+        let mut expected = Fq2::ZERO;
+        let pairs = [
+            (
+                Fq2([Fq(MODULUS - 1), Fq(MODULUS - 2)]),
+                Fq2([Fq(MODULUS - 1), Fq(MODULUS - 1)]),
+            ),
+            (
+                Fq2([Fq(MODULUS / 2), Fq(123456789)]),
+                Fq2([Fq(987654321), Fq(MODULUS - 3)]),
+            ),
+            (Fq2::ONE, Fq2::ZERO),
+        ];
+        for _ in 0..100 {
+            for &(a, b) in &pairs {
+                acc.add_mul(a, b);
+                expected = expected + a * b;
+            }
+        }
+        acc.add_scaled_u64(pairs[0].0, u64::MAX);
+        expected = expected + pairs[0].0.scale(u128::from(u64::MAX));
+        acc.add_fq2(pairs[1].1);
+        expected = expected + pairs[1].1;
+        assert_eq!(acc.finish(), expected);
     }
 }
