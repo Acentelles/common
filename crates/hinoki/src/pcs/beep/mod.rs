@@ -842,7 +842,7 @@ impl<'a> Transcript<'a> {
 /// Whether rows of `len` words, one for each sampled point, are worth
 /// handing to the workers one at a time. Short rows cost less than that.
 fn beside(len: usize) -> bool {
-    const MIN_WORDS: usize = 1 << 12;
+    const MIN_WORDS: usize = 1 << 15;
     len >= MIN_WORDS && crate::multicore::current_num_threads() > 1 && !crate::lowmem::active()
 }
 
@@ -919,27 +919,59 @@ struct DeferredRow {
 ///
 /// The policy fixes how many rows are batched, so a proof cannot grow
 /// this state.
+enum DeferredBase {
+    #[cfg(test)]
+    Dense(Vec<F>),
+    Masked {
+        layout: compact_mask::Layout,
+        weights: Vec<F>,
+        seed: Seed,
+    },
+}
+
 struct DeferredWeights {
-    base: Vec<F>,
+    base: DeferredBase,
     scale: F,
     folds: Vec<F>,
     rows: Vec<DeferredRow>,
 }
 
 impl DeferredWeights {
+    #[cfg(test)]
     fn new(base: Vec<F>) -> Self {
         Self {
-            base,
+            base: DeferredBase::Dense(base),
             scale: F::ONE,
             folds: Vec::new(),
             rows: Vec::new(),
         }
     }
 
+    fn masked(layout: compact_mask::Layout, weights: Vec<F>, seed: Seed) -> Self {
+        Self {
+            base: DeferredBase::Masked {
+                layout,
+                weights,
+                seed,
+            },
+            scale: F::ONE,
+            folds: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn current_len(&self) -> usize {
+        match &self.base {
+            #[cfg(test)]
+            DeferredBase::Dense(base) => base.len(),
+            DeferredBase::Masked { layout, .. } => layout.words >> self.folds.len(),
+        }
+    }
+
     /// Replace the weights w with gamma[0] * w + sum_i gamma[i + 1] * B_i,
     /// where B_i is the row with `1 << log` entries at `points[i]`.
     fn batch(&mut self, gamma: &[F], points: &[F], log: usize, lanes_log: usize) {
-        assert_eq!(self.base.len(), 1 << log);
+        assert_eq!(self.current_len(), 1 << log);
         assert!(lanes_log <= log);
         let (&scale, coefficients) = gamma.split_first().unwrap();
         assert_eq!(coefficients.len(), points.len());
@@ -963,14 +995,28 @@ impl DeferredWeights {
     }
 
     fn fold(&mut self, x: F) {
-        bind_low(&mut self.base, x);
+        #[cfg(test)]
+        if let DeferredBase::Dense(base) = &mut self.base {
+            bind_low(base, x);
+        }
         self.folds.push(x);
     }
 
     /// The weights that dense batching would hold at this point.
-    fn weights(&self, basis: &NovelBasis) -> Vec<F> {
-        let mut weights = vec![F::ZERO; self.base.len()];
-        binary_field::mul_scalar_into(&self.base, &mut weights, self.scale);
+    fn weights(&self, basis: &NovelBasis) -> Option<Vec<F>> {
+        let mut weights = match &self.base {
+            #[cfg(test)]
+            DeferredBase::Dense(base) => {
+                let mut weights = vec![F::ZERO; base.len()];
+                binary_field::mul_scalar_into(base, &mut weights, self.scale);
+                weights
+            }
+            DeferredBase::Masked {
+                layout,
+                weights,
+                seed,
+            } => layout.fold_extended_weights(weights, seed, &self.folds, self.scale)?,
+        };
         let mut row_weights = vec![F::ZERO; weights.len()];
         for row in &self.rows {
             let folds = &self.folds[row.depth..];
@@ -993,7 +1039,7 @@ impl DeferredWeights {
                 *weight += value;
             }
         }
-        weights
+        Some(weights)
     }
 }
 
@@ -1054,25 +1100,45 @@ fn prove_or_verify(
     transcript.challenger.absorb_slice(&binding.values);
     transcript.challenger.absorb_slice(&context);
     weights.absorb(&mut transcript.challenger);
-    let weights = policy
-        .mask_layout()
-        .extend_weights(&weights.into_dense(), &binding.masking_seed)?;
-    if weights.len() != 1 << policy.packed_log {
-        return None;
-    }
-    transcript.challenger.absorb_slice(&target.to_bytes());
+    let raw_weights = weights.into_dense();
+    let mask_layout = policy.mask_layout();
     // The transcript has absorbed the statement's weights. The prover
-    // reads them in every sumcheck round, so it batches each row into them.
-    // The verifier reads them in the terminal check only and defers the
-    // rows until then. Tests can run both for the verifier and compare the
-    // two at the terminal check. Outside tests the verifier has no dense
-    // weights to read.
+    // reads them in every sumcheck round, so it extends and batches each row
+    // densely. The verifier reads them in the terminal check only and defers
+    // both compact-mask extension and row batching until then.
     let (mut dense, mut deferred) = if witness.is_some() {
-        (Some(weights), None)
+        let extended = mask_layout.extend_weights(&raw_weights, &binding.masking_seed, true)?;
+        if extended.len() != 1 << policy.packed_log {
+            return None;
+        }
+        (Some(extended), None)
     } else {
-        let reference = dense_reference().then(|| weights.clone());
-        (reference, Some(DeferredWeights::new(weights)))
+        if raw_weights.len() < mask_layout.active
+            || raw_weights[mask_layout.active..]
+                .iter()
+                .any(|&weight| weight != F::ZERO)
+            || mask_layout.message_end() > mask_layout.words
+            || mask_layout.words != 1 << policy.packed_log
+        {
+            return None;
+        }
+        let reference = if dense_reference() {
+            Some(mask_layout.extend_weights(&raw_weights, &binding.masking_seed, false)?)
+        } else {
+            None
+        };
+        let mut active = raw_weights;
+        active.truncate(mask_layout.active);
+        (
+            reference,
+            Some(DeferredWeights::masked(
+                mask_layout,
+                active,
+                binding.masking_seed,
+            )),
+        )
     };
+    transcript.challenger.absorb_slice(&target.to_bytes());
     let pins = policy.binding_points(root, &binding.masking_seed);
     let (encoded_pins, _) = binding.values.as_chunks();
     let pin_claims: Vec<_> = encoded_pins.iter().copied().map(F::from_bytes).collect();
@@ -1249,7 +1315,7 @@ fn prove_or_verify(
             message.resize(1 << log, F::ZERO);
             let weights = match &deferred {
                 Some(deferred) => {
-                    let terminal = deferred.weights(&basis);
+                    let terminal = deferred.weights(&basis)?;
                     if let Some(reference) = &dense {
                         assert_eq!(&terminal, reference, "deferred rows differ from dense");
                     }
@@ -1317,11 +1383,13 @@ fn prove_or_verify(
         } else {
             Vec::new()
         };
-        let leaf_hashes: Vec<_> = opened
-            .chunks_exact(width)
-            .enumerate()
-            .map(|(i, row)| commitment::hash_leaf(row, salts.get(i)))
-            .collect();
+        let mut leaf_hashes = vec![[0; size_of::<Hash>()]; indices.len()];
+        commitment::hash_leaves_into(
+            &opened,
+            salted(level).then_some(salts.as_slice()),
+            width,
+            &mut leaf_hashes,
+        );
         if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
             return None;
         }
@@ -1564,13 +1632,13 @@ mod tests {
             .collect();
         batch_weights(dense, &gamma, &rows);
         deferred.batch(&gamma, &points, log, lanes_log);
-        assert_eq!(&deferred.weights(basis), dense);
+        assert_eq!(&deferred.weights(basis).unwrap(), dense);
     }
 
     fn fold_both((dense, deferred): (&mut Vec<F>, &mut DeferredWeights), basis: &NovelBasis, x: F) {
         bind_low(dense, x);
         deferred.fold(x);
-        assert_eq!(&deferred.weights(basis), dense);
+        assert_eq!(&deferred.weights(basis).unwrap(), dense);
     }
 
     #[test]
@@ -1587,7 +1655,7 @@ mod tests {
                 for trial in 0..4 {
                     let mut dense: Vec<_> = (0..1 << log).map(|_| stream.field()).collect();
                     let mut deferred = DeferredWeights::new(dense.clone());
-                    assert_eq!(deferred.weights(&basis), dense);
+                    assert_eq!(deferred.weights(&basis).unwrap(), dense);
                     let (dense, deferred) = (&mut dense, &mut deferred);
                     batch_both((dense, deferred), &basis, &mut stream, 2, lanes_log);
                     for fold in 0..log {
@@ -1647,7 +1715,7 @@ mod tests {
                             let rows = vec![basis.at(log - 4, point)];
                             batch_weights(&mut dense, &[scale, coefficient], &rows);
                             deferred.batch(&[scale, coefficient], &[point], log - 4, 0);
-                            assert_eq!(deferred.weights(&basis), dense);
+                            assert_eq!(deferred.weights(&basis).unwrap(), dense);
                             fold_both((&mut dense, &mut deferred), &basis, x);
                         }
                     }
@@ -1695,7 +1763,7 @@ mod tests {
             let binding = policy.bind(root, &message, masking_seed);
             let extended = policy
                 .mask_layout()
-                .extend_weights(&weights.clone().into_dense(), &masking_seed)
+                .extend_weights(&weights.clone().into_dense(), &masking_seed, false)
                 .unwrap();
             let target = dot(&extended, &message);
             let mut opening = Self {
